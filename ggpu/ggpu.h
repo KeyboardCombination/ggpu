@@ -78,7 +78,10 @@ typedef enum GpuLoadOp { kLoad, kClear } GpuLoadOp;
 typedef enum GpuStoreOp { kDontCare, kStore } GpuStoreOp;
 
 // Determines what the hardware fragment stage should use for the factor
-typedef enum GpuFactor { kZeroFactor, kOneFactor, kSrcColorFactor, kDstColorFactor, kSrcAlphaFactor, kDstAlphaFactor } GpuFactor;
+typedef enum GpuFactor {
+    kZeroFactor, kOneFactor, kSrcColorFactor, kDstColorFactor, kSrcAlphaFactor, kDstAlphaFactor,
+    kOneMinusSrcColorFactor, kOneMinusDstColorFactor, kOneMinusSrcAlphaFactor, kOneMinusDstAlphaFactor
+} GpuFactor;
 
 // Determines what math operation the hardware rasterizer should use
 typedef enum GpuBlend { kAddBlend, kSubtractBlend, kRevSubtractBlend, kMinBlend, kMaxBlend } GpuBlend;
@@ -151,6 +154,8 @@ typedef struct GpuSamplerDesc {
 
 // Controls how images blend with eachother (can be used for transparency, for example.)
 typedef struct GpuBlendDesc {
+    // When false the attachment is written opaquely and the factors/ops are ignored
+    bool blendEnable;
     GpuBlend colorOp;
     GpuFactor srcColorFactor;
     GpuFactor dstColorFactor;
@@ -2482,13 +2487,16 @@ GpuPipeline gpuCreateGraphicsPipeline(
         }
 
         VkPipelineColorBlendAttachmentState* states = calloc(numBlendStates, sizeof(VkPipelineColorBlendAttachmentState));
-        const VkBlendFactor factors[] = { VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA };
+        const VkBlendFactor factors[] = {
+            VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_DST_ALPHA,
+            VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA
+        };
         const VkBlendOp ops[] = { VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX };
 
         for (int i = 0; i < numBlendStates; i++) {
             GpuBlendDesc b = rasterDescription.blendStates[i];
             VkPipelineColorBlendAttachmentState blend = { 0 };
-            blend.blendEnable = VK_FALSE;
+            blend.blendEnable = b.blendEnable ? VK_TRUE : VK_FALSE;
             blend.srcColorBlendFactor = factors[b.srcColorFactor];
             blend.dstColorBlendFactor = factors[b.dstColorFactor];
             blend.colorBlendOp = ops[b.colorOp];
