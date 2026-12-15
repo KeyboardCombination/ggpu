@@ -16,6 +16,7 @@
 #define GGPU_MAX_PENDING_WAITS 8
 
 #define GGPU_MAX_TEXTURES 16384
+#define GGPU_MAX_SLOT_RANGES 256
 #define GGPU_MAX_COLOR_TARGETS 8
 
 #define _GGPU_PRIVATE static
@@ -50,6 +51,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+
+#include "ggpu_offset.h"
 
 // Determines what graphics queue the buffer or allocated object is located in
 typedef enum GpuQueueType { kGraphicsQueue, kComputeQueue, kTransferQueue } GpuQueueType;
@@ -128,7 +131,7 @@ typedef enum GpuStage {
 typedef enum GpuHazard {
     kIndirectHazard = 1,
     kDescriptorHazards = 2,
-    kDepthHazard = 3,
+    kDepthHazard = 4,
 } GpuHazard;
 
 // Holds information about the name and shader bytecode. When used in a pipeline,
@@ -154,7 +157,6 @@ typedef struct GpuSamplerDesc {
 
 // Controls how images blend with eachother (can be used for transparency, for example.)
 typedef struct GpuBlendDesc {
-    // When false the attachment is written opaquely and the factors/ops are ignored
     bool blendEnable;
     GpuBlend colorOp;
     GpuFactor srcColorFactor;
@@ -220,8 +222,8 @@ typedef struct CpuPtr {
 typedef struct GpuCommandBuffer {
     VkCommandBuffer buffer;
     GpuQueueType queueType;
-    uint32_t frameIndex;   // which frame slot's pool this came from
-    uint32_t bufferIndex;  // index within that slot
+    uint32_t frameIndex; // which frame slot's pool this came from
+    uint32_t bufferIndex; // index within that slot
 } GpuCommandBuffer;
 
 // Internal usage of an image
@@ -339,12 +341,17 @@ typedef struct GpuContext {
     uint32_t maxTextures;
     uint32_t maxSamplers;
 
+    // Free heap slots (gpuAllocateTexture / gpuAllocateSampler)
+    GpuOffsetAllocator textureSlots;
+    GpuOffsetAllocator samplerSlots;
+    GpuOffsetRange textureSlotRanges[GGPU_MAX_SLOT_RANGES];
+    GpuOffsetRange samplerSlotRanges[GGPU_MAX_SLOT_RANGES];
+
     // Queues
     GpuCommandPool graphicsPool;
     GpuCommandPool transferPool;
     GpuCommandPool computePool;
 
-    // Unique queue families in use, for VK_SHARING_MODE_CONCURRENT resources
     uint32_t queueFamilies[3];
     uint32_t queueFamilyCount;
 
@@ -518,6 +525,23 @@ uint32_t gpuCreateSampler(GpuSamplerDesc desc, uint32_t slotIndex);
 // texture heap to your specified `image`.
 uint32_t gpuCreateTexture(GpuImage image, uint32_t slotIndex);
 
+// Puts `image` in a free slot of the texture heap and returns the slot.
+// Please don't mix with `gpuCreateTexture` on fixed slots... our allocator doesn't know about those
+uint32_t gpuAllocateTexture(GpuImage image);
+
+// `count` images in consecutive slots (for shaders that read slot + n), returns the first
+uint32_t gpuAllocateTextures(const GpuImage* images, uint32_t count);
+
+// Gives textures back (what gpuAllocateTexture(s) returned).
+// Make sure nothing in flight can read them because the next allocation can overwrite them
+void gpuReleaseTextures(uint32_t first, uint32_t count);
+
+// Creates a sampler in a free slot of the sampler heap and returns the slot
+uint32_t gpuAllocateSampler(GpuSamplerDesc desc);
+
+// Gives a sampler back
+void gpuReleaseSampler(uint32_t sampler);
+
 // Reads `bytes` bytes from a GPU pointer and populates `destCpuData` with exactly `bytes` bytes
 void gpuReadback(void* destCpuData, GpuPtr srcGpu, uint32_t bytes);
 
@@ -606,6 +630,14 @@ _GGPU_PRIVATE VKAPI_ATTR VkBool32 VKAPI_CALL _gpu_validation_callback(
     return VK_FALSE;
 }
 
+_GGPU_PRIVATE VkAttachmentLoadOp _gpu_load_op(int op) {
+    switch (op) {
+        case kClear: return VK_ATTACHMENT_LOAD_OP_CLEAR;
+        case kDontCare: return VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        default: return VK_ATTACHMENT_LOAD_OP_LOAD;
+    }
+}
+
 _GGPU_PRIVATE uint32_t _gpu_find_memory_type(uint32_t typeBits, VkMemoryPropertyFlags required) {
     VkPhysicalDeviceMemoryProperties props;
     vkGetPhysicalDeviceMemoryProperties(ggpu.physicalDevice, &props);
@@ -613,7 +645,9 @@ _GGPU_PRIVATE uint32_t _gpu_find_memory_type(uint32_t typeBits, VkMemoryProperty
     for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
         bool typeMatch = (typeBits >> i) & 1;
         bool propMatch = (props.memoryTypes[i].propertyFlags & required) == required;
-        if (typeMatch && propMatch) return i;
+        if (typeMatch && propMatch) {
+            return i;
+        }
     }
 
     gpuAssert(false, "_gpu_find_memory_type(): no suitable memory type found!");
@@ -668,7 +702,11 @@ _GGPU_PRIVATE VkInstance _gpu_create_instance() {
 #endif
     const char* kEnabledExtensions[] = {
         "VK_KHR_surface",
+#if defined(_WIN32)
         "VK_KHR_win32_surface",
+#elif defined(__linux__)
+        "VK_KHR_xcb_surface",
+#endif
 #ifdef GGPU_VALIDATION
         "VK_EXT_debug_utils"
 #endif
@@ -737,9 +775,143 @@ _GGPU_PRIVATE void _gpu_register_swapchain_images() {
         img->heapIndex = UINT32_MAX;
     }
 
-    if (ggpu.imagePool.poolSize < GGPU_IMAGE_USER_START)
+    if (ggpu.imagePool.poolSize < GGPU_IMAGE_USER_START) {
         ggpu.imagePool.poolSize = GGPU_IMAGE_USER_START;
+    }
 }
+
+// Swapchain for the platform headers
+_GGPU_PRIVATE void _gpu_create_swapchain(VkExtent2D windowExtent, void (*callback)(int width, int height)) {
+    GpuSwapchain* sc = &ggpu.swapchain;
+    VkSurfaceKHR surface = sc->surface;
+    ggpu.swapchainCallback = callback;
+
+    VkSurfaceCapabilitiesKHR caps;
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ggpu.physicalDevice, surface, &caps);
+
+    VkSurfaceFormatKHR fmt = _gpu_choose_surface_format();
+    VkPresentModeKHR mode = _gpu_choose_present_mode();
+
+    VkExtent2D extent = caps.currentExtent;
+    if (extent.width == 0xFFFFFFFF) {
+        // Alright, we have to choose our stuff
+        extent = windowExtent;
+        extent.width = extent.width < caps.minImageExtent.width ? caps.minImageExtent.width : extent.width;
+        extent.width = extent.width > caps.maxImageExtent.width ? caps.maxImageExtent.width : extent.width;
+        extent.height = extent.height < caps.minImageExtent.height ? caps.minImageExtent.height : extent.height;
+        extent.height = extent.height > caps.maxImageExtent.height ? caps.maxImageExtent.height : extent.height;
+    }
+
+    uint32_t imageCount = caps.minImageCount + 1;
+    if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount) {
+        imageCount = caps.maxImageCount;
+    }
+
+    gpuAssert(imageCount <= GGPU_MAX_SWAPCHAIN_IMAGES, "gpuCreateSwapchain(): image count exceeds GGPU_MAX_SWAPCHAIN_IMAGES!");
+
+    VkSwapchainCreateInfoKHR info = { 0 };
+    VkSwapchainKHR oldSwapchain = ggpu.swapchain.rawSwapchain;
+
+    info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    info.surface = surface;
+    info.minImageCount = imageCount;
+    info.imageFormat = fmt.format;
+    info.imageColorSpace = fmt.colorSpace;
+    info.imageExtent = extent;
+    info.imageArrayLayers = 1;
+    info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.preTransform = caps.currentTransform;
+    info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    info.presentMode = mode;
+    info.clipped = VK_TRUE;
+    info.oldSwapchain = oldSwapchain;
+
+    gpuAssert(vkCreateSwapchainKHR(ggpu.device, &info, NULL, &sc->rawSwapchain) == VK_SUCCESS,
+        "gpuCreateSwapchain(): vkCreateSwapchainKHR failed!");
+
+    sc->format = fmt.format;
+    sc->extent = extent;
+    sc->imageCount = imageCount;
+
+    // Retrieve images
+    vkGetSwapchainImagesKHR(ggpu.device, sc->rawSwapchain, &sc->imageCount, NULL);
+    vkGetSwapchainImagesKHR(ggpu.device, sc->rawSwapchain, &sc->imageCount, sc->images);
+
+    // Create one view per swapchain image
+    for (uint32_t i = 0; i < sc->imageCount; i++) {
+        VkImageViewCreateInfo viewInfo = { 0 };
+        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        viewInfo.image = sc->images[i];
+        viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.format = sc->format;
+        viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        viewInfo.subresourceRange.levelCount = 1;
+        viewInfo.subresourceRange.layerCount = 1;
+        gpuAssert(vkCreateImageView(ggpu.device, &viewInfo, NULL, &sc->views[i]) == VK_SUCCESS,
+            "gpuCreateSwapchain(): failed to create image view %u!", i);
+    }
+
+    // Sync stuff
+    if (sc->inFlight[0] == VK_NULL_HANDLE) {
+        VkSemaphoreCreateInfo semInfo = { 0 };
+        semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+        // Create semaphores for context related stuff
+        for (uint32_t i = 0; i < GGPU_FRAMES_IN_FLIGHT; i++) {
+            vkCreateSemaphore(ggpu.device, &semInfo, NULL, &sc->inFlight[i]);
+        }
+
+        for (uint32_t i = 0; i < GGPU_MAX_SWAPCHAIN_IMAGES; i++) {
+            vkCreateSemaphore(ggpu.device, &semInfo, NULL, &sc->renderFinished[i]);
+        }
+
+        VkFenceCreateInfo fenceInfo = { 0 };
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        for (uint32_t i = 0; i < GGPU_FRAMES_IN_FLIGHT; i++) {
+            vkCreateFence(ggpu.device, &fenceInfo, NULL, &sc->fences[i]);
+        }
+    }
+
+    if (oldSwapchain != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(ggpu.device, oldSwapchain, NULL);
+    }
+
+    _gpu_register_swapchain_images();
+    callback((int) extent.width, (int) extent.height);
+#ifdef GGPU_VALIDATION
+    printf("gpuCreateSwapchain(): %ux%u, %u images, format %d\n",
+        extent.width, extent.height, sc->imageCount, sc->format);
+#endif
+}
+
+// Swapchain, its sync objects and the surface
+_GGPU_PRIVATE void _gpu_destroy_swapchain() {
+    // Swapchain images and views
+    vkDeviceWaitIdle(ggpu.device);
+
+    for (uint32_t i = 0; i < ggpu.swapchain.imageCount; i++) {
+        vkDestroyImageView(ggpu.device, ggpu.swapchain.views[i], NULL);
+    }
+
+    vkDestroySwapchainKHR(ggpu.device, ggpu.swapchain.rawSwapchain, NULL);
+
+    // Sync primitives
+    for (uint32_t i = 0; i < GGPU_FRAMES_IN_FLIGHT; i++) {
+        vkDestroySemaphore(ggpu.device, ggpu.swapchain.inFlight[i], NULL);
+        vkDestroyFence(ggpu.device, ggpu.swapchain.fences[i], NULL);
+        ggpu.swapchain.inFlight[i] = VK_NULL_HANDLE;
+        ggpu.swapchain.fences[i] = VK_NULL_HANDLE;
+    }
+
+    for (uint32_t i = 0; i < GGPU_MAX_SWAPCHAIN_IMAGES; i++) {
+        vkDestroySemaphore(ggpu.device, ggpu.swapchain.renderFinished[i], NULL);
+    }
+
+    vkDestroySurfaceKHR(ggpu.instance, ggpu.swapchain.surface, NULL);
+}
+
 
 _GGPU_PRIVATE VkPhysicalDevice _gpu_get_physical_device() {
     uint32_t physicalDeviceCount;
@@ -798,16 +970,27 @@ _GGPU_PRIVATE VkDeviceQueueCreateInfo _gpu_find_queue_family(bool graphics, bool
     uint32_t graphicsFamily = 0;
     for (graphicsFamily = start; graphicsFamily < familyCount; graphicsFamily++) {
         VkQueueFamilyProperties properties = familyProperties[graphicsFamily];
-        if (properties.queueCount == 0) continue;
+        if (properties.queueCount == 0) {
+            continue;
+        }
 
         // Is it what we are looking for?
-        if (_gpu_btest(properties.queueFlags, VK_QUEUE_TRANSFER_BIT) && transfer) break;
-        if (_gpu_btest(properties.queueFlags, VK_QUEUE_GRAPHICS_BIT) && graphics) break;
-        if (_gpu_btest(properties.queueFlags, VK_QUEUE_COMPUTE_BIT) && compute) break;
+        if (_gpu_btest(properties.queueFlags, VK_QUEUE_TRANSFER_BIT) && transfer) {
+            break;
+        }
+
+        if (_gpu_btest(properties.queueFlags, VK_QUEUE_GRAPHICS_BIT) && graphics) {
+            break;
+        }
+
+        if (_gpu_btest(properties.queueFlags, VK_QUEUE_COMPUTE_BIT) && compute) {
+            break;
+        }
     }
 
-    if (graphicsFamily >= familyCount)
+    if (graphicsFamily >= familyCount) {
         graphicsFamily = fallback;
+    }
 
     free(familyProperties);
 
@@ -974,9 +1157,15 @@ _GGPU_PRIVATE VkDevice _gpu_create_device() {
     ggpu.queueFamilyCount = 0;
     for (uint32_t i = 0; i < 3; i++) {
         bool seen = false;
-        for (uint32_t j = 0; j < queueCreateInfoCount; j++)
-            if (queueCreateInfos[j].queueFamilyIndex == familyInfos[i].queueFamilyIndex) seen = true;
-        if (seen) continue;
+        for (uint32_t j = 0; j < queueCreateInfoCount; j++) {
+            if (queueCreateInfos[j].queueFamilyIndex == familyInfos[i].queueFamilyIndex) {
+                seen = true;
+            }
+        }
+
+        if (seen) {
+            continue;
+        }
 
         queueCreateInfos[queueCreateInfoCount++] = familyInfos[i];
         ggpu.queueFamilies[ggpu.queueFamilyCount++] = familyInfos[i].queueFamilyIndex;
@@ -1018,17 +1207,41 @@ _GGPU_PRIVATE VkImageAspectFlags _gpu_get_aspect_flags(VkImageCreateInfo imageCr
 
 // Helper utility
 _GGPU_PRIVATE VkPipelineStageFlags2 _gpu_get_stage_flags(GpuStage stage) {
+    if (stage == kAllStage) {
+        return VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
+
     VkPipelineStageFlags2 flags = 0;
 
-    if (_gpu_btest(stage, kTransferStage)) flags |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    if (_gpu_btest(stage, kComputeStage)) flags |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    if (_gpu_btest(stage, kVertexStage)) flags |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-    if (_gpu_btest(stage, kFragmentStage)) flags |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-    if (_gpu_btest(stage, kColorOutputStage)) flags |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    if (_gpu_btest(stage, kDepthOutputStage)) flags |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    if (_gpu_btest(stage, kTransferStage)) {
+        flags |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    }
+
+    if (_gpu_btest(stage, kComputeStage)) {
+        flags |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    }
+
+    if (_gpu_btest(stage, kVertexStage)) {
+        flags |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+    }
+
+    if (_gpu_btest(stage, kFragmentStage)) {
+        flags |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    }
+
+    if (_gpu_btest(stage, kColorOutputStage)) {
+        flags |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    }
+
+    if (_gpu_btest(stage, kDepthOutputStage)) {
+        flags |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    }
 
     // Safety fallback if no bits were matched
-    if (flags == 0) flags |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    if (flags == 0) {
+        flags |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
+
     return flags;
 }
 
@@ -1079,7 +1292,6 @@ _GGPU_PRIVATE void _gpu_create_basic_heap() {
     _cmd_write_resource_descriptors = (PFN_vkWriteResourceDescriptorsEXT) vkGetDeviceProcAddr(ggpu.device, "vkWriteResourceDescriptorsEXT");
     _cmd_write_sampler_descriptors = (PFN_vkWriteSamplerDescriptorsEXT) vkGetDeviceProcAddr(ggpu.device, "vkWriteSamplerDescriptorsEXT");
 
-    // cache heap properties so gpuCreateImage knows descriptor sizes
     ggpu.heapProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT;
     VkPhysicalDeviceProperties2 props2 = { 0 };
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
@@ -1095,7 +1307,9 @@ _GGPU_PRIVATE GpuBuffer _gpu_get_buffer(GpuPtr ptr) {
 
 // Binds descriptors
 _GGPU_PRIVATE void _gpu_bind_descriptor_heap(GpuCommandBuffer cmd) {
-    if (_cmd_bind_resource_heap == NULL) return;
+    if (_cmd_bind_resource_heap == NULL) {
+        return;
+    }
 
     VkPhysicalDeviceDescriptorHeapPropertiesEXT* props = &ggpu.heapProperties;
 
@@ -1116,7 +1330,7 @@ _GGPU_PRIVATE void _gpu_bind_descriptor_heap(GpuCommandBuffer cmd) {
     _cmd_bind_sampler_heap(cmd.buffer, &samplerInfo);
 }
 
-// Initializes a Windows only swapchain object, after calling `gpuCreateSurface`
+// Initializes the swapchain (platform header), after calling `gpuCreateSurface`
 void gpuCreateSwapchain(void (*callback)(int width, int height));
 
 // Assumes that `path` points to a valid SPIR-V bytecode file
@@ -1189,6 +1403,11 @@ void gpuBarrierHazards(GpuCommandBuffer commandBuffer, GpuStage from, GpuStage t
     memoryBarrier.dstAccessMask = dstAccess;
     memoryBarrier.dstStageMask = _gpu_get_stage_flags(to);
 
+    // indirect commands and counts are read in their own stage
+    if (_gpu_btest(hazard, kIndirectHazard)) {
+        memoryBarrier.dstStageMask |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    }
+
     VkDependencyInfo dependency = { 0 };
     dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
     dependency.memoryBarrierCount = 1;
@@ -1248,7 +1467,9 @@ void gpuInit() {
 // Frees an image on the next `gpuBeginFrame` or `gpuFlushDeletion`
 void gpuFreeImage(GpuImage image) {
     // lol
-    if (!image.active) return;
+    if (!image.active) {
+        return;
+    }
 
     uint32_t frame = ggpu.currentFrame % GGPU_FRAMES_IN_FLIGHT;
     gpuAssert(ggpu.imageDeletionSize[frame] < GGPU_MAX_DELETIONS,
@@ -1289,8 +1510,9 @@ void gpuFreeImmediate(GpuPtr gpuPtr) {
     GpuBuffer* entry = &ggpu.stagingPool.allocationsPool[gpuPtr.allocationPoolId];
     gpuAssert(entry->buffer != VK_NULL_HANDLE, "gpuFreeImmediate(): double free!");
 
-    if (entry->cpu != NULL)
+    if (entry->cpu != NULL) {
         vkUnmapMemory(ggpu.device, entry->memory);
+    }
 
     vkDestroyBuffer(ggpu.device, entry->buffer, NULL);
     vkFreeMemory(ggpu.device, entry->memory, NULL);
@@ -1305,12 +1527,14 @@ void gpuFlushDeletion() {
     GpuStagingPool* pool = &ggpu.stagingPool;
 
     uint32_t queueSize = ggpu.deletionSize[frame];
-    for (uint32_t i = 0; i < queueSize; i++)
+    for (uint32_t i = 0; i < queueSize; i++) {
         gpuFreeImmediate(ggpu.deletionQueue[frame][i]);
+    }
 
     uint32_t imageQueueSize = ggpu.imageDeletionSize[frame];
-    for (uint32_t i = 0; i < imageQueueSize; i++)
+    for (uint32_t i = 0; i < imageQueueSize; i++) {
         gpuFreeImageImmediate(ggpu.imageDeletionQueue[frame][i]);
+    }
 
     ggpu.imageDeletionSize[frame] = 0;
     ggpu.deletionSize[frame] = 0;
@@ -1451,10 +1675,10 @@ GpuPtr gpuMallocAligned(uint32_t bytes, uint32_t alignment, GpuMemoryType memory
             break;
     }
 
-    // Default usage for everything that isn't a descriptor heap buffer
-    if (usageFlags == 0)
+    if (usageFlags == 0) {
         usageFlags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
             | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
 
     VkBufferCreateInfo bufferCreateInfo = { 0 };
     bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -1471,10 +1695,10 @@ GpuPtr gpuMallocAligned(uint32_t bytes, uint32_t alignment, GpuMemoryType memory
     VkMemoryRequirements memReqs;
     vkGetBufferMemoryRequirements(ggpu.device, buffer, &memReqs);
 
-    // Respect caller alignment on top of Vulkan's own requirement
     VkDeviceSize finalAlignment = memReqs.alignment;
-    if (alignment != 0 && alignment > finalAlignment)
+    if (alignment != 0 && alignment > finalAlignment) {
         finalAlignment = alignment;
+    }
 
     VkDeviceSize allocSize = (memReqs.size + finalAlignment - 1) & ~(finalAlignment - 1);
     VkPhysicalDeviceMemoryProperties memProps;
@@ -1511,9 +1735,10 @@ GpuPtr gpuMallocAligned(uint32_t bytes, uint32_t alignment, GpuMemoryType memory
         "gpuMallocAligned(): vkBindBufferMemory failed!");
 
     void* mapped = NULL;
-    if (needsMapping)
+    if (needsMapping) {
         gpuAssert(vkMapMemory(ggpu.device, memory, 0, allocSize, 0, &mapped) == VK_SUCCESS,
             "gpuMallocAligned(): vkMapMemory failed!");
+    }
 
     VkBufferDeviceAddressInfo addressInfo = { 0 };
     addressInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
@@ -1564,6 +1789,9 @@ void gpuAllocateHeaps(uint32_t maxTextures, uint32_t maxSamplers) {
     ggpu.samplerHeap = gpuMalloc((uint32_t) samplerHeapSize, kHeapMemory);
     ggpu.maxTextures = maxTextures;
     ggpu.maxSamplers = maxSamplers;
+
+    gpuOffsetInit(&ggpu.textureSlots, maxTextures, ggpu.textureSlotRanges, GGPU_MAX_SLOT_RANGES);
+    gpuOffsetInit(&ggpu.samplerSlots, maxSamplers, ggpu.samplerSlotRanges, GGPU_MAX_SLOT_RANGES);
 }
 
 // Submits the recorded commands in `commandBuffer` and stalls the CPU until work is finished
@@ -1582,8 +1810,9 @@ void gpuSubmitBlocking(GpuCommandBuffer commandBuffer) {
     vkWaitForFences(ggpu.device, 1, &fence, VK_TRUE, UINT64_MAX);
 
     uint32_t* used = &pool->commandQueue[commandBuffer.frameIndex];
-    if (*used > 0 && commandBuffer.bufferIndex == *used - 1)
+    if (*used > 0 && commandBuffer.bufferIndex == *used - 1) {
         (*used)--;
+    }
 }
 
 // Submits the recorded commands in `commandBuffer` asynchronously
@@ -1676,7 +1905,7 @@ GpuImage gpuCreateImage(GpuTextureDesc desc) {
     imageInfo.extent.width = desc.width;
     imageInfo.extent.height = desc.height;
     imageInfo.extent.depth = 1;
-    imageInfo.mipLevels = max(desc.mipLevels, 1);
+    imageInfo.mipLevels = desc.mipLevels > 1 ? desc.mipLevels : 1;
     imageInfo.arrayLayers = 1;
     imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1740,7 +1969,7 @@ GpuImage gpuCreateImage(GpuTextureDesc desc) {
     entry->image = image;
     entry->view = view;
     entry->memory = memory;
-    entry->mips = max(desc.mipLevels, 1);
+    entry->mips = desc.mipLevels > 1 ? desc.mipLevels : 1;
     entry->format = desc.colorFormat;
     entry->extent = (VkExtent2D){ desc.width, desc.height };
     entry->aspect = aspect;
@@ -1970,8 +2199,13 @@ void gpuEndImageBatch(GpuUploadBatch* batch) {
             vkCmdPipelineBarrier2(batch->cmd.buffer, &depDstToSrc);
 
             // Halve dimensions for next mip level
-            if (mipWidth > 1) mipWidth /= 2;
-            if (mipHeight > 1) mipHeight /= 2;
+            if (mipWidth > 1) {
+                mipWidth /= 2;
+            }
+
+            if (mipHeight > 1) {
+                mipHeight /= 2;
+            }
         }
 
         VkImageMemoryBarrier2 finalLayout = { 0 };
@@ -1998,8 +2232,9 @@ void gpuEndImageBatch(GpuUploadBatch* batch) {
 
     // free all staging buffers now that GPU is done
     gpuSubmitBlocking(batch->cmd);
-    for (uint32_t i = 0; i < batch->stagingCount; i++)
+    for (uint32_t i = 0; i < batch->stagingCount; i++) {
         gpuFreeImmediate(batch->stagingBuffers[i]);
+    }
 }
 
 // Helper utility that uploads a singular CPU mapped image `data` to the GPU
@@ -2062,6 +2297,29 @@ void gpuDrawIndirect(GpuPipeline* pipeline, GpuCommandBuffer commandBuffer, void
     _cmd_push_data(buffer, &pushInfo);
 
     vkCmdDrawIndirect(buffer, _gpu_get_buffer(indirectBuffer).buffer, offset, drawCount, stride);
+}
+
+
+// Equivalent of a gpuDraw, but you can specify the command buffer that is allocated on the GPU
+// `data` is the push constant struct
+// `offset` is the offset to read the command buffer,
+// `drawCount` is the number of objects to draw (can be 0)
+// `stride` is the size of each draw command
+void gpuDrawIndexedIndirect(GpuPipeline* pipeline, GpuCommandBuffer commandBuffer, void* data,
+    GpuPtr indexBuffer, GpuPtr indirectBuffer, uint32_t offset, uint32_t drawCount, uint32_t stride) {
+    VkCommandBuffer buffer = commandBuffer.buffer;
+
+    vkCmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
+
+    VkPushDataInfoEXT pushInfo = { 0 };
+    pushInfo.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+    pushInfo.offset = 0;
+    pushInfo.data.address = (const void*) data;
+    pushInfo.data.size = pipeline->layoutSize;
+    _cmd_push_data(buffer, &pushInfo);
+
+    vkCmdBindIndexBuffer(buffer, _gpu_get_buffer(indexBuffer).buffer, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexedIndirect(buffer, _gpu_get_buffer(indirectBuffer).buffer, offset, drawCount, stride);
 }
 
 // Invokes the hardware rasterizer.
@@ -2203,10 +2461,61 @@ uint32_t gpuCreateTexture(GpuImage image, uint32_t slotIndex) {
     return (uint32_t)(offset / imageSize);
 }
 
+// base utilities
+_GGPU_PRIVATE uint32_t _gpu_texture_index_base() {
+    return (uint32_t) (ggpu.heapProperties.minResourceHeapReservedRange / ggpu.heapProperties.imageDescriptorSize);
+}
+
+_GGPU_PRIVATE uint32_t _gpu_sampler_index_base() {
+    return (uint32_t) (ggpu.heapProperties.minSamplerHeapReservedRange / ggpu.heapProperties.samplerDescriptorSize);
+}
+
+uint32_t gpuAllocateTextures(const GpuImage* images, uint32_t count) {
+    uint32_t first = gpuOffsetAlloc(&ggpu.textureSlots, count);
+    gpuAssert(first != GPU_OFFSET_NONE, "gpuAllocateTextures(): no %u free texture slots (gpuAllocateHeaps maxTextures = %u)\n",
+        count, ggpu.maxTextures);
+    if (first == GPU_OFFSET_NONE) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        gpuCreateTexture(images[i], first + i);
+    }
+
+    return _gpu_texture_index_base() + first;
+}
+
+uint32_t gpuAllocateTexture(GpuImage image) {
+    return gpuAllocateTextures(&image, 1);
+}
+
+void gpuReleaseTextures(uint32_t first, uint32_t count) {
+    uint32_t slot = first - _gpu_texture_index_base();
+    gpuAssert(gpuOffsetFree(&ggpu.textureSlots, slot, count),
+        "gpuReleaseTextures(): textures %u..%u weren't allocated (or too fragmented)\n", first, first + count - 1);
+}
+
+uint32_t gpuAllocateSampler(GpuSamplerDesc desc) {
+    uint32_t slot = gpuOffsetAlloc(&ggpu.samplerSlots, 1);
+    gpuAssert(slot != GPU_OFFSET_NONE, "gpuAllocateSampler(): no free sampler slots (gpuAllocateHeaps maxSamplers = %u)\n",
+        ggpu.maxSamplers);
+    if (slot == GPU_OFFSET_NONE) {
+        return 0;
+    }
+
+    return gpuCreateSampler(desc, slot);
+}
+
+void gpuReleaseSampler(uint32_t sampler) {
+    gpuAssert(gpuOffsetFree(&ggpu.samplerSlots, sampler - _gpu_sampler_index_base(), 1),
+        "gpuReleaseSampler(): sampler %u wasn't allocated\n", sampler);
+}
+
 // Reads `bytes` bytes from a GPU pointer and populates `destCpuData` with exactly `bytes` bytes
 void gpuReadback(void* destCpuData, GpuPtr srcGpu, uint32_t bytes) {
-    if (destCpuData == NULL)
+    if (destCpuData == NULL) {
         return;
+    }
 
     GpuStagingPool* pool = &ggpu.stagingPool;
     GpuBuffer* srcAlloc = &pool->allocationsPool[srcGpu.allocationPoolId];
@@ -2262,7 +2571,9 @@ GpuUploadBatch gpuBeginUploadBatch() {
 // Adds an already allocated gpu pointer `dst` to be batch copied from the staging `data` buffer.
 // The allocated region's length must be >= `bytes`
 void gpuBatchUploadBuffer(GpuUploadBatch* batch, GpuPtr dst, void* data, uint32_t bytes) {
-    if (bytes == 0) return;
+    if (bytes == 0) {
+        return;
+    }
 
     GpuPtr staging = gpuMalloc(bytes, kSharedMemory);
     memcpy(staging.cpuAddress, data, bytes);
@@ -2284,8 +2595,9 @@ void gpuBatchUploadBuffer(GpuUploadBatch* batch, GpuPtr dst, void* data, uint32_
 // Stops the upload batch and frees it at the end
 void gpuEndUploadBatch(GpuUploadBatch* batch) {
     gpuSubmitBlocking(batch->cmd);
-    for (uint32_t i = 0; i < batch->stagingCount; i++)
+    for (uint32_t i = 0; i < batch->stagingCount; i++) {
         gpuFreeImmediate(batch->stagingBuffers[i]);
+    }
 }
 
 // Helper function that automatically uploads CPU mapped data to a GPU mapped `dst` pointer
@@ -2321,7 +2633,9 @@ void gpuMemcpy(GpuPtr dest, GpuPtr src, uint32_t bytes) {
     }
 
     // Looks like we would've crashed!
-    if (toCopy == 0) return;
+    if (toCopy == 0) {
+        return;
+    }
 
     VkBufferCopy region = { 0 };
     region.srcOffset = srcOffset;
@@ -2342,7 +2656,9 @@ void gpuBeginRenderPass(GpuCommandBuffer cmd, GpuRenderPassDesc desc) {
 
     for (uint32_t i = 0; i < GGPU_MAX_COLOR_TARGETS; i++) {
         GpuColorAttachment* t = &desc.colorTargets[i];
-        if (t->image.index == 0) break;
+        if (t->image.index == 0) {
+            break;
+        }
 
         GpuImageInternal* img = _gpu_get_raw_image(t->image);
         colorTargetCount++;
@@ -2351,7 +2667,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cmd, GpuRenderPassDesc desc) {
         attachmentInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         attachmentInfo.imageView = img->view;
         attachmentInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        attachmentInfo.loadOp = t->loadOp == kClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachmentInfo.loadOp = _gpu_load_op(t->loadOp);
         attachmentInfo.storeOp = t->storeOp == kStore ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         attachmentInfo.clearValue.color = t->clearColor;
 
@@ -2365,7 +2681,7 @@ void gpuBeginRenderPass(GpuCommandBuffer cmd, GpuRenderPassDesc desc) {
         depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         depthAttachment.imageView = img->view;
         depthAttachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        depthAttachment.loadOp = desc.depthTarget.loadOp == kClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        depthAttachment.loadOp = _gpu_load_op(desc.depthTarget.loadOp);
         depthAttachment.storeOp = desc.depthTarget.storeOp == kStore ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         depthAttachment.clearValue.depthStencil.depth = desc.depthTarget.clearDepth;
     }
@@ -2474,7 +2790,6 @@ GpuPipeline gpuCreateGraphicsPipeline(
     multisampleState.rasterizationSamples = sampleCount;
     multisampleState.alphaToCoverageEnable = rasterDescription.alphaCoverage ? VK_TRUE : VK_FALSE;
 
-    // if caller provides blend state use it, otherwise default to opaque write
     VkPipelineColorBlendStateCreateInfo colorBlendInfo = { 0 };
     uint32_t numBlendStates = 0;
     colorBlendInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -2482,8 +2797,11 @@ GpuPipeline gpuCreateGraphicsPipeline(
 
     if (rasterDescription.blendStates != NULL) {
         for (int i = 0; i < GGPU_MAX_COLOR_TARGETS; i++) {
-            if (rasterDescription.blendStates[i].colorWriteMask != 0) numBlendStates++;
-            else break;
+            if (rasterDescription.blendStates[i].colorWriteMask != 0) {
+                numBlendStates++;
+            } else {
+                break;
+            }
         }
 
         VkPipelineColorBlendAttachmentState* states = calloc(numBlendStates, sizeof(VkPipelineColorBlendAttachmentState));
@@ -2528,8 +2846,11 @@ GpuPipeline gpuCreateGraphicsPipeline(
 
     uint32_t numColorTargets = 0;
     for (uint32_t i = 0; i < GGPU_MAX_COLOR_TARGETS; i++) {
-        if (rasterDescription.colorTargets[i] != 0) numColorTargets++;
-        else break;
+        if (rasterDescription.colorTargets[i] != 0) {
+            numColorTargets++;
+        } else {
+            break;
+        }
     }
 
     gpuAssert(numColorTargets == numBlendStates, "gpuCreateGraphicsPipeline(): got %d color targets but only %d blend states were specified",
@@ -2570,7 +2891,9 @@ GpuPipeline gpuCreateGraphicsPipeline(
     vkDestroyShaderModule(ggpu.device, vertexIr.module, NULL);
     vkDestroyShaderModule(ggpu.device, fragmentIr.module, NULL);
 
-    if (numBlendStates != 0) free((void*) colorBlendInfo.pAttachments);
+    if (numBlendStates != 0) {
+        free((void*) colorBlendInfo.pAttachments);
+    }
 
     GpuPipeline pipeline = { 0 };
     pipeline.pipeline = graphicsPipeline;
@@ -2584,8 +2907,10 @@ GpuPipeline gpuCreateGraphicsPipeline(
 // Destroys the specified pipeline
 void gpuDestroyPipeline(GpuPipeline pipeline) {
     vkDeviceWaitIdle(ggpu.device);
-    if (pipeline.pipelineType == kComputePipeline)
+    if (pipeline.pipelineType == kComputePipeline) {
         vkDestroyPipelineLayout(ggpu.device, pipeline.layout, NULL);
+    }
+
     vkDestroyPipeline(ggpu.device, pipeline.pipeline, NULL);
 }
 
@@ -2629,17 +2954,21 @@ GpuPipeline gpuCreateComputePipeline(uint32_t computePushSize, GpuShader compute
 void gpuDestroy() {
     // Wait for fences for like a second
     for (uint32_t i = 0; i < GGPU_FRAMES_IN_FLIGHT; i++) {
-        if (ggpu.swapchain.fences[i] != VK_NULL_HANDLE)
+        if (ggpu.swapchain.fences[i] != VK_NULL_HANDLE) {
             vkWaitForFences(ggpu.device, 1, &ggpu.swapchain.fences[i], VK_TRUE, 1000000000ULL);
+        }
     }
 
-    if (ggpu.stagingPool.stagingFence != VK_NULL_HANDLE)
+    if (ggpu.stagingPool.stagingFence != VK_NULL_HANDLE) {
         vkWaitForFences(ggpu.device, 1, &ggpu.stagingPool.stagingFence, VK_TRUE, 1000000000ULL);
+    }
 
     vkDeviceWaitIdle(ggpu.device);
     for (uint32_t i = GGPU_IMAGE_USER_START; i < ggpu.imagePool.poolSize; i++) {
         GpuImageInternal* img = &ggpu.imagePool.images[i];
-        if (img->image == VK_NULL_HANDLE) continue;
+        if (img->image == VK_NULL_HANDLE) {
+            continue;
+        }
 
         vkDestroyImageView(ggpu.device, img->view, NULL);
         vkDestroyImage(ggpu.device, img->image, NULL);
@@ -2647,15 +2976,25 @@ void gpuDestroy() {
     }
 
     // Free heap buffers
-    if (ggpu.resourceHeap.allocationPoolId != 0) gpuFreeImmediate(ggpu.resourceHeap);
-    if (ggpu.samplerHeap.allocationPoolId != 0) gpuFreeImmediate(ggpu.samplerHeap);
+    if (ggpu.resourceHeap.allocationPoolId != 0) {
+        gpuFreeImmediate(ggpu.resourceHeap);
+    }
+
+    if (ggpu.samplerHeap.allocationPoolId != 0) {
+        gpuFreeImmediate(ggpu.samplerHeap);
+    }
 
     // Free any remaining buffers in the staging pool!!
     for (uint32_t i = 0; i < ggpu.stagingPool.allocPoolSize; i++) {
         GpuBuffer* buf = &ggpu.stagingPool.allocationsPool[i];
-        if (buf->buffer == VK_NULL_HANDLE) continue;
-        if (buf->cpu != NULL)
+        if (buf->buffer == VK_NULL_HANDLE) {
+            continue;
+        }
+
+        if (buf->cpu != NULL) {
             vkUnmapMemory(ggpu.device, buf->memory);
+        }
+
         vkDestroyBuffer(ggpu.device, buf->buffer, NULL);
         vkFreeMemory(ggpu.device, buf->memory, NULL);
     }
@@ -2689,8 +3028,9 @@ void gpuRecreateSwapchain() {
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ggpu.physicalDevice,
         ggpu.swapchain.surface, &caps);
 
-    if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0)
+    if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) {
         return;
+    }
 
     vkDeviceWaitIdle(ggpu.device);
 
@@ -2738,7 +3078,6 @@ void gpuEndFrame(GpuCommandBuffer cmd) {
     vkCmdPipelineBarrier2(cmd.buffer, &dep);
     vkEndCommandBuffer(cmd.buffer);
 
-    // Waits on the acquire semaphore plus anything queued with gpuQueueWait(kGraphicsQueue, ...)
     _gpu_queue_submit(&ggpu.graphicsPool, &cmd.buffer, frame,
         sc->inFlight[frame], VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         sc->renderFinished[image], sc->fences[frame]);
@@ -2752,10 +3091,11 @@ void gpuEndFrame(GpuCommandBuffer cmd) {
     present.pImageIndices = &image;
 
     VkResult pres = vkQueuePresentKHR(ggpu.graphicsPool.queue, &present);
-    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || ggpu.swapchain.resized)
+    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || ggpu.swapchain.resized) {
         gpuRecreateSwapchain();
-    else
+    } else {
         gpuAssert(pres == VK_SUCCESS, "gpuEndFrame(): vkQueuePresentKHR failed!");
+    }
 
     vkWaitForFences(ggpu.device, 1, &sc->fences[frame], VK_TRUE, UINT64_MAX);
     ggpu.currentFrame++;

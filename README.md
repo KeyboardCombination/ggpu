@@ -8,7 +8,7 @@
 * uses the raw windows api as of right now, might do linux soon?
 
 ## features
-* custom vulkan gpu memory allocation
+* custom vulkan gpu memory allocation (helper is using the offset allocator)
 * uses pointer objects for shaders (i'm currently using glsl, but you can use slang too)
 * dynamic rendering
 * unified image layouts
@@ -16,7 +16,7 @@
 * compute pipeline
 * graphics pipeline
 * double buffering
-* win32 windowing + support
+* win32 windowing, linux windowing and support
 * opaque pointer types (also a difference between cpu/gpu mapped stuff, so that reduces another class of memory errors)
 * minimalist api surface without compromising much on speed and flexibility
 
