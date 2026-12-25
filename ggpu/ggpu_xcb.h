@@ -1,5 +1,5 @@
-#ifndef GGPU_LINUX_H
-#define GGPU_LINUX_H
+#ifndef GGPU_XCB_H
+#define GGPU_XCB_H
 
 // This should be included last! >:3
 // linus supports :o
@@ -36,11 +36,11 @@ void gpuDestroyWindow();
 
 // Returns false when the window is closed
 bool gpuPollEvents();
-#endif // GGPU_LINUX_H
+#endif // GGPU_XCB_H
 
-#ifndef GGPU_IMPLEMENTATION_IMPORTED_LINUX
+#ifndef GGPU_IMPLEMENTATION_IMPORTED_XCB
 #ifdef GGPU_IMPLEMENTATION
-#define GGPU_IMPLEMENTATION_IMPORTED_LINUX
+#define GGPU_IMPLEMENTATION_IMPORTED_XCB
 
 static GpuWindow ggpuWindow = { 0 };
 

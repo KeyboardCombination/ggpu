@@ -706,6 +706,7 @@ _GGPU_PRIVATE VkInstance _gpu_create_instance() {
         "VK_KHR_win32_surface",
 #elif defined(__linux__)
         "VK_KHR_xcb_surface",
+        "VK_KHR_wayland_surface" // TODO: Technically not true
 #endif
 #ifdef GGPU_VALIDATION
         "VK_EXT_debug_utils"
